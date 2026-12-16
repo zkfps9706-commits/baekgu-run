@@ -35,7 +35,7 @@ body.touch #mute{right:auto;left:50%;transform:translateX(-50%)}
 </head>
 <body>
 <div id="screen">
-  <canvas id="c" width="320" height="180" role="img" aria-label="백구 달리기 게임 화면. 강아지가 저절로 달립니다. 스페이스바로 점프하고 아래쪽 화살표로 슬라이드해 장애물을 피합니다."></canvas>
+  <canvas id="c" width="320" height="180" role="img" aria-label="백구 달리기 게임 화면. 강아지가 저절로 달립니다. 스페이스바로 점프하고 아래쪽 화살표로 슬라이드해 장애물을 피하거나, 원조 모드에서는 스페이스바를 연타해 달립니다."></canvas>
 </div>
 <div class="pad" id="padJump" aria-hidden="true">점프</div>
 <div class="pad" id="padSlide" aria-hidden="true">슬라이드</div>
@@ -44,7 +44,8 @@ body.touch #mute{right:auto;left:50%;transform:translateX(-50%)}
 <script>
 'use strict';
 /* ───────── 조절하기 쉬운 값들 ───────── */
-const GOAL = 1200;         // 집까지 거리(m)
+const RUN_GOAL = 1200;     // 모험 달리기: 집까지 거리(m)
+let GOAL = RUN_GOAL;       // 지금 모드의 거리
 const BASE_SPEED = 15;     // 출발할 때 속도(m/s)
 const SPEED_UP = 0.45;     // 집에 다 왔을 때 더 빨라지는 정도(0.45 = +45%)
 const BOOST_PUSH = 1.25;   // 황금 뼈다귀 부스트 속도 배수
@@ -52,6 +53,17 @@ const GRAVITY = 800;       // 중력(클수록 빨리 떨어짐)
 const FINISH_BONUS = 50;   // 완주하면 받는 뼈다귀
 const PPM = 12;            // 1m당 픽셀
 const RANKS = ['전설의','번개','씩씩한','산책하는'];   // 부딪힌 횟수 0, 1, 2, 3번 이상
+
+/* 원조 연타 달리기 */
+const MASH = {
+  goal: 600,               // 집까지 거리(m)
+  push: 2.0,               // 한 번 누를 때 붙는 속도
+  drag: 0.9,               // 속도가 줄어드는 정도
+  max: 55,                 // 최고 속도(m/s)
+  lateHelp: 0.25,          // 집에 가까울수록 누르는 힘이 세지는 정도
+  boostTime: 1.3, boostPush: 1.2, boneGap: 90, fever: 4,
+  ranks: [[22,'전설의'],[27,'번개'],[34,'씩씩한'],[45,'산책하는'],[1e9,'느긋한']]   // 기록(초)별 등급
+};
 
 const W = 320, H = 180, FOOT = 149, HORIZON = 112;
 const cv = document.getElementById('c'), screenCtx = cv.getContext('2d');
@@ -351,8 +363,24 @@ let state='title', T=0, stT=0, dist=0, v=0, time=0, gauge=0, fever=0, boost=0, i
     dogX=74, lastTap=-9, press=0, jpress=0, bubble=0, bubbleText='', banner=0, shownSeason=0, count=0, newBest=false, flash=0,
     jy=0, jvy=0, jumpsLeft=1, jumpWant=0, slideHeld=false, slideT=0, hurt=0, shake=0, cleared=0, earned=0, obs=[], items=[], parts=[],
     focus={row:2,i:[0,0,0]}, notice='', noticeT=0, zones=[];
+let mode='run', modeI=0, taps=0, topV=0;          // mode: run 모험 달리기, mash 원조 연타
+const gearNow=()=>mode==='mash'?'none':save.gear;
+// 연타 최고 기록은 이 탭에서만 보이고, 탭을 닫으면 사라진다
+let mashBest=null;
+try{ const b=parseFloat(sessionStorage.getItem('baekgu-mash-best')); if(b>0) mashBest=b;
+  for(const k of ['baekgu-best','baekgu-best-600']) localStorage.removeItem(k); }catch{}      // 예전 버전이 남긴 기록 정리
 const sliding=()=>state==='run'&&jy===0&&(slideHeld||slideT>0);
-function go(s){ state=s; stT=0; document.body.classList.toggle('play',s==='run'||s==='ready'); }
+function go(s){ state=s; stT=0; document.body.classList.toggle('play',mode==='run'&&(s==='run'||s==='ready')); }
+function openMode(){
+  mode='run'; GOAL=RUN_GOAL; dog=DOGS.find(d=>d.id===save.dog);
+  dist=v=jy=jvy=fever=boost=inv=hurt=bubble=slideT=0; slideHeld=false; parts=[]; setMusic('title'); go('mode');
+}
+function chooseMode(i){
+  modeI=i;
+  if(i===0){ mode='run'; GOAL=RUN_GOAL; sfx.pick(); openSelect(); }
+  else { mode='mash'; GOAL=MASH.goal; dog=DOGS[0]; sfx.bark(); start(); }
+}
+const leave=()=>{ sfx.pick(); mode==='mash'?openMode():openSelect(); };
 function openSelect(){
   focus={row:2,i:[DOGS.indexOf(dog),GEARS.findIndex(x=>x.id===save.gear),0]};
   notice=''; noticeT=0; dist=v=jy=jvy=fever=boost=inv=hurt=bubble=slideT=0; slideHeld=false; parts=[]; setMusic('title'); go('select');
@@ -361,6 +389,7 @@ function openSelect(){
    간격은 거리가 아니라 시간으로 잡아서 빨라져도 피할 틈이 남는다 */
 const speedAt=d=>BASE_SPEED*dog.speed*(1+SPEED_UP*clamp(d/GOAL,0,1));
 function makeCourse(){
+  if(mode==='mash'){ obs=[]; items=[]; for(let d=35;d<GOAL-25;d+=MASH.boneGap-5+hash(d)*10) items.push({d,h:22,big:true}); return; }
   obs=[]; items=[{d:24,h:14},{d:26.5,h:14},{d:29,h:14}];
   let d=45, n=0, highs=0, lows=0;
   while(d<GOAL-35){
@@ -382,9 +411,9 @@ function makeCourse(){
   }
 }
 function start(){
-  dist=v=time=gauge=fever=boost=inv=bones=phase=bubble=flash=jy=jvy=jumpWant=slideT=hurt=shake=cleared=earned=hits=0;
-  slideHeld=won=newBest=false; dogX=74; parts=[]; shownSeason=0; banner=0; count=4; jumpsLeft=dog.jumps;
-  maxHp=hp=dog.hp+(save.gear==='boots'?1:0);
+  dist=v=time=gauge=fever=boost=inv=bones=phase=bubble=flash=jy=jvy=jumpWant=slideT=hurt=shake=cleared=earned=hits=taps=topV=0;
+  slideHeld=won=newBest=false; dogX=mode==='mash'?84:74; parts=[]; shownSeason=0; banner=0; count=4; jumpsLeft=dog.jumps;
+  maxHp=hp=dog.hp+(gearNow()==='boots'?1:0);
   makeCourse(); setMusic('run'); go('ready');
 }
 function say(s,d=.9){ bubbleText=s; bubble=d; }
@@ -406,12 +435,23 @@ function move(dx,dy){
   if(dx&&focus.row<2){ const n=(focus.row?GEARS:DOGS).length; focus.i[focus.row]=(focus.i[focus.row]+dx+n)%n; }
   noticeT=0; sfx.move();
 }
-const resultReady=gap=>stT>1&&gap>.4;            // 점프를 누르다가 바로 넘어가지 않게
+const resultReady=gap=>stT>1&&gap>(mode==='mash'?.7:.4);            // 점프를 누르다가 바로 넘어가지 않게
 function confirm_(){
   initAudio(); const gap=T-lastTap; lastTap=T; press=.08;
-  if(state==='title'){ if(stT>.3){ sfx.bark(); openSelect(); } }
+  if(state==='title'){ if(stT>.3){ sfx.bark(); openMode(); } }
+  else if(state==='mode'){ if(stT>.25) chooseMode(modeI); }
   else if(state==='select'){ if(stT>.25) choose(); }
   else if(state==='result'){ if(resultReady(gap)){ sfx.bark(); start(); } }
+}
+// 원조 모드: 누를 때마다 빨라진다
+function mash(){
+  initAudio(); lastTap=T; press=.08; if(state!=='run') return;
+  taps++; v=Math.min(MASH.max,v+MASH.push*(1+MASH.lateHelp*dist/GOAL)*(fever>0?1.3:1)*(boost>0?MASH.boostPush:1)); sfx.step();
+  dogX+=2.5;                                     // 누를 때마다 앞으로 움찔
+  if(fever<=0){ gauge+=.024; if(gauge>=1) startFever(); }
+  for(let i=0;i<3;i++) add('dust',dogX-14,FOOT-3,rnd(-46,-12),rnd(-34,-6),rnd(.3,.55));
+  if(fever>0) add('heart',dogX+rnd(-16,14),FOOT-rnd(14,34),rnd(-50,-20),rnd(-34,-12),.9);
+  if(taps%20===0){ say('멍!'); sfx.bark(); }
 }
 function jump(){
   initAudio(); jpress=.12; lastTap=T; if(state!=='run') return;
@@ -426,7 +466,7 @@ function slide(down){
   slideT=.4; jumpWant=0; if(jy>0) jvy=Math.min(jvy,-420); sfx.slide();      // 공중에서 누르면 빨리 내려온다
 }
 function startFever(){
-  gauge=1; fever=dog.fever; flash=calm?0:.25; sfx.fever(); say('멍멍!!',1.2);
+  gauge=1; fever=mode==='mash'?MASH.fever:dog.fever; flash=calm?0:.25; sfx.fever(); say('멍멍!!',1.2);
   for(let i=0;i<22;i++){ const a=i/22*6.283; add(i%2?'star':'heart',dogX,FOOT-20,Math.cos(a)*80,Math.sin(a)*60,.9); }
 }
 function add(k,x,y,vx,vy,life){ if(parts.length<220) parts.push({k,x,y,vx,vy,life,max:life,r:Math.random()}); }
@@ -438,21 +478,25 @@ addEventListener('keydown',e=>{
   if(e.repeat||e.ctrlKey||e.metaKey||e.altKey) return;
   if(c==='KeyM'){ toggleMute(); return; }
   if(play){
-    if(JUMP_KEYS.includes(c)) jump(); else if(SLIDE_KEYS.includes(c)) slide(true);
-    else if(c==='Escape'){ sfx.pick(); openSelect(); }
+    if(c==='Escape') leave();
+    else if(mode==='mash'){ if(c==='Space') mash(); }
+    else if(JUMP_KEYS.includes(c)) jump(); else if(SLIDE_KEYS.includes(c)) slide(true);
     return;
   }
   if(c==='Space'||(c==='Enter'&&e.target!==muteBtn)) confirm_();
+  else if(state==='mode'&&(c==='ArrowLeft'||c==='ArrowRight')){ modeI=1-modeI; sfx.move(); }
+  else if(sel&&c==='Escape'){ sfx.pick(); openMode(); }
   else if(sel&&c==='ArrowUp') move(0,-1);
   else if(sel&&c==='ArrowDown') move(0,1);
   else if(sel&&c==='ArrowLeft') move(-1,0);
   else if(sel&&c==='ArrowRight') move(1,0);
-  else if((c==='KeyS'||c==='Escape')&&state==='result'&&stT>.5){ sfx.pick(); openSelect(); }
+  else if((c==='KeyS'||c==='Escape')&&state==='result'&&stT>.5) leave();
 });
 addEventListener('keyup',e=>{ if(e.code==='Space') e.preventDefault(); if(SLIDE_KEYS.includes(e.code)) slide(false); });
 let slidePointer=null;
 addEventListener('pointerdown',e=>{
   if(e.target===muteBtn) return; e.preventDefault(); initAudio();
+  if(mode==='mash'&&(state==='run'||state==='ready'||state==='home')){ mash(); return; }   // 연타 모드는 화면 아무 데나
   if(state==='run'||state==='ready'){                                       // 왼쪽 절반은 점프, 오른쪽 절반은 슬라이드
     if(e.clientX<innerWidth/2) jump(); else { slidePointer=e.pointerId; slide(true); }
     return;
@@ -489,18 +533,40 @@ function finish(ok){
   else { v=0; sfx.tired(); }
   store(); go(ok?'home':'tired');
 }
+function finishMash(){
+  won=true; dist=GOAL; fever=boost=0; sfx.home(); setMusic('title');
+  if(mashBest===null||time<mashBest){ mashBest=time; newBest=true; try{ sessionStorage.setItem('baekgu-mash-best',time.toFixed(2)); }catch{} }
+  go('home');
+}
+function updateMash(dt){
+  time+=dt; v=Math.max(0,v-v*MASH.drag*dt-.25*dt); dist+=v*dt; topV=Math.max(topV,v);
+  if(fever>0){ fever-=dt; gauge=Math.max(0,fever/MASH.fever); if(fever<=0){ fever=0; gauge=0; } }
+  else gauge=Math.max(0,gauge-.06*dt);
+  boost=Math.max(0,boost-dt);
+  if(boost>0&&Math.random()<dt*40) add('fire',dogX-20,FOOT-rnd(4,24),rnd(-90,-40),rnd(-14,14),.4);
+  if(fever>0&&Math.random()<dt*18) add('star',dogX-18,FOOT-rnd(6,32),rnd(-70,-30),rnd(-10,10),.7);
+  dogX+=((84+v*1.6)-dogX)*Math.min(1,dt*3);
+  for(const b of items) if(!b.got&&sx(b.d)<dogX+16){
+    b.got=true; bones++; v=Math.min(MASH.max,v+5); boost=MASH.boostTime; sfx.bone(); say('냠!',.7);
+    if(fever<=0) gauge=Math.min(.99,gauge+.08);
+    for(let i=0;i<14;i++) add(i%3?'star':'fire',dogX+16,FOOT-24,rnd(-60,50),rnd(-60,20),.6);
+  }
+  if(seasonIdx!==shownSeason){ shownSeason=seasonIdx; banner=2; }
+  if(dist>=GOAL) finishMash();
+}
 function update(dt){
   T+=dt; stT+=dt; press=Math.max(0,press-dt); jpress=Math.max(0,jpress-dt); bubble=Math.max(0,bubble-dt); banner=Math.max(0,banner-dt);
   flash=Math.max(0,flash-dt); noticeT=Math.max(0,noticeT-dt); hurt=Math.max(0,hurt-dt); shake=Math.max(0,shake-dt);
   if(state==='ready'){
     const n=3-Math.floor(stT/.75);
-    if(n!==count){ count=n; if(n>0) sfx.beep(false); else { sfx.beep(true); go('run'); banner=2; v=BASE_SPEED*.6; if(save.gear==='cape') boost=inv=4; } }
+    if(n!==count){ count=n; if(n>0) sfx.beep(false); else { sfx.beep(true); go('run'); banner=2; if(mode==='run'){ v=BASE_SPEED*.6; if(save.gear==='cape') boost=inv=4; } } }
   }
   if(jy>0||jvy>0){                               // 점프
     jy+=jvy*dt; jvy-=GRAVITY*dt;
     if(jy<=0){ jy=0; jvy=0; jumpsLeft=dog.jumps; jpress=0; for(let i=0;i<4;i++) add('dust',dogX+rnd(-12,12),FOOT-2,rnd(-30,30),rnd(-14,-2),.3); }
   }
-  if(state==='run'){
+  if(state==='run'&&mode==='mash') updateMash(dt);
+  else if(state==='run'){
     if(jumpWant>0){ jumpWant-=dt; if(jy===0) jump(); }
     const goal=speedAt(dist)*(fever>0?1.2:1)*(boost>0?BOOST_PUSH:1);
     time+=dt; v+=(goal-v)*Math.min(1,dt*2.6); dist+=v*dt;                  // 저절로 달린다
@@ -550,7 +616,7 @@ function update(dt){
     if(p.k.startsWith('air')) p.x+=Math.sin(T*2+p.r*9)*8*dt; else if(p.k==='star') p.vy+=60*dt;
   }
   parts=parts.filter(p=>p.life>0&&p.x>-12&&p.y<H+6);
-  setSeason(state==='title'||state==='select'?0:dist/GOAL);
+  setSeason(state==='title'||state==='mode'||state==='select'?0:dist/GOAL);
 }
 
 /* ───────── 배경 ───────── */
@@ -588,7 +654,7 @@ function background(cam){
   props(cam,1,23,0,(x,y,i)=>R(x,139+hash(i)*16,3+hash(i+2)*5,1,P.rd));
   R(0,159,W,21,P.grass);
   // 거리 표지판
-  for(let m=200;m<GOAL;m+=200){ const x=(m*PPM)-cam+84; if(x>-40&&x<W+10){ R(x+13,112,3,24,'#75594c'); R(x,100,34,15,'#8a5d42'); R(x+1,101,32,13,'#ffe9c0'); text(''+(GOAL-m),x+16,102,'#8a5d42','center',null); } }
+  for(let gap=mode==='mash'?100:200,m=gap;m<GOAL;m+=gap){ const x=(m*PPM)-cam+84; if(x>-40&&x<W+10){ R(x+13,112,3,24,'#75594c'); R(x,100,34,15,'#8a5d42'); R(x+1,101,32,13,'#ffe9c0'); text(''+(GOAL-m),x+16,102,'#8a5d42','center',null); } }
 }
 function foreground(cam){
   props(cam,1.25,17,0,(x,y,i)=>{ const h=hash(i*5), gy=164+h*12;
@@ -619,7 +685,7 @@ function drawBubble(x,y,s){
   text(s,x+5,y+3,'#33264a','left',null);
 }
 function drawDog(){
-  const F=frames(dog,save.gear); let img, y=FOOT-45-Math.round(jy);
+  const F=frames(dog,gearNow()); let img, y=FOOT-45-Math.round(jy);
   if(state==='tired'||(state==='result'&&!won)) img=F.tired;
   else if(hurt>.75&&state==='run') img=F.hurt;
   else if(sliding()) img=F.slide[Math.floor(T*10)%2];
@@ -711,11 +777,13 @@ function hud(){
   const hx=40+200*p, m=dog.dark?'#fff':INK; R(hx-5,7,10,9,INK); R(hx-4,8,8,7,dog.fur); R(hx-4,5,2,4,INK); R(hx+2,5,2,4,INK); R(hx,10,1,2,m); R(hx+3,11,2,1,m);
   for(let i=0;i<6;i++) R(246-i,4+i,2+i*2,1,RED); R(242,10,10,6,'#ffe9c0'); R(246,12,3,4,'#8a5d42');
   text(time.toFixed(1)+'초',314,5,'#fff','right');
-  for(let i=0;i<maxHp;i++) g.drawImage(HEART_IMG[i<hp?0:1],5+i*14,20+(hp===1&&i===0&&T%.4<.2?-1:0));
+  if(mode==='mash') text(Math.round(v*3.6)+' km/h',6,20,boost>0?'#ff9d4d':'#ffe96b');
+  else for(let i=0;i<maxHp;i++) g.drawImage(HEART_IMG[i<hp?0:1],5+i*14,20+(hp===1&&i===0&&T%.4<.2?-1:0));
   boneCount(bones,314,21);
   R(6,36,76,8,INK); R(7,37,74,6,'#fff'); R(7,37,Math.round(74*clamp(gauge,0,1)),6,fever>0&&T%.2<.1?'#ffe96b':'#ff8fa8');
   if(fever>0) text('하얀마음 모드!',170,38,T%.24<.12?'#ffe96b':'#fff','center');
   else if(boost>0) text(inv>0?'무적 질주!':'황금 뼈다귀 파워!',170,38,T%.2<.1?'#ff9d4d':'#ffe96b','center');
+  if(mode==='mash'){ if(mashBest) text('최고 '+mashBest.toFixed(2)+'초',314,37,'#ffe96b','right'); mashButton(v<3&&time>1.5?'연타!!':''); return; }
   for(const o of obs){                           // 다가오는 장애물 알림: 화살표가 눌러야 할 방향
     if(o.done) continue; const eta=(sx(o.d)-dogX)/(Math.max(v,5)*PPM); if(eta>1.5) break;
     const up=o.type!=='high';
@@ -726,6 +794,7 @@ function hud(){
 }
 if(touch) document.body.classList.add('touch');
 const padJump=document.getElementById('padJump'), padSlide=document.getElementById('padSlide');
+function mashButton(s){ button(160,157,120,s||(touch?'화면 연타!':'SPACE 연타!'),press>0); }
 function playButtons(){
   if(touch){ padJump.classList.toggle('on',jpress>0); padSlide.classList.toggle('on',sliding()||slideHeld); return; }
   button(60,157,104,touch?'점프':'SPACE 점프',jpress>0);
@@ -740,6 +809,24 @@ function gearIcon(id,x,y){
   else if(id==='boots') for(const a of [0,10]){ R(x+a,y+3,6,10,INK); R(x+a+1,y+4,4,8,'#ffd23f'); R(x+a,y+10,9,6,INK); R(x+a+1,y+11,7,4,'#ffd23f'); }
   else if(id==='hat'){ E(x+10,y+12,11,4,INK); E(x+10,y+7,7,6,INK); E(x+10,y+12,10,3,'#e8c66a'); E(x+10,y+7,6,5,'#f4d98a'); R(x+4,y+9,12,2,RED); }
   else { for(let i=0;i<14;i++){ const w=6+i; R(x+9-w/2-1,y+2+i,w+2,1,INK); R(x+9-w/2,y+2+i,w,1,i%5===4?'#c2323a':RED); } R(x+7,y+1,5,2,'#ffd75e'); }
+}
+const MODES=[{name:'모험 달리기',a:'점프와 슬라이드로',b:'장애물을 피해요'},{name:'원조 연타 달리기',a:touch?'화면을 연타할수록':'스페이스바를 연타해',b:touch?'빨라져요':'빠르게 달려요'}];
+function drawMode(){
+  g.globalAlpha=.45; R(0,0,W,H,'#2b2145'); g.globalAlpha=1;
+  text('어떻게 달릴까?',160,8,'#fff','center');
+  const runBest=Object.values(save.best), bests=[runBest.length?Math.min(...runBest):null,mashBest];
+  MODES.forEach((m,k)=>{
+    const x=10+k*154, on=modeI===k, d=k?DOGS[0]:dog, F=frames(d,k?'none':save.gear), c=x+73;
+    card(x,28,146,120,on,on); text(m.name,c,34,RED,'center',null);
+    const hop=k?0:Math.max(0,Math.sin(T*4))*12, im=k?F.run[Math.floor(T*(on?22:12))%8]:hop>1?F.jump:F.run[Math.floor(T*14)%8];
+    R(x+8,97,130,2,'#cfa874'); if(!k) g.drawImage(obstacleImg(0,0),x+84,72);
+    else for(let i=0;i<3;i++) R(x+10+i*4,66+i*9,on?22:14,1,'#ff9d4d');
+    g.drawImage(im,Math.round(x+(k?46:24)),Math.round(53-hop));
+    text(m.a,c,101,INK,'center',null); text(m.b,c,115,INK,'center',null);
+    text(bests[k]?'최고 '+bests[k].toFixed(2)+'초':'아직 기록 없음',c,131,bests[k]?'#2f7d4f':'#a3927f','center',null);
+    zone(x,26,146,124,()=>chooseMode(k));
+  });
+  if(touch) text('하고 싶은 쪽을 눌러 주세요',160,160,'#fff','center'); else button(160,157,170,'←→ 고르기  SPACE 시작',false);
 }
 function drawSelect(){
   g.globalAlpha=.45; R(0,0,W,H,'#2b2145'); g.globalAlpha=1;
@@ -770,20 +857,21 @@ function drawSelect(){
   });
   if(row===2) R(98,154,124,26,'#ffe25e');
   button(160,156,120,touch||row!==2?'출발!':'SPACE 출발!',row===2&&blink());
-  if(!touch) text('방향키로 선택',7,161,'#fff');
+  if(!touch) text('방향키로 선택',172,4,'#ffe96b','center');
+  button(48,156,84,touch?'모드 변경':'Esc 모드',false); zone(4,152,90,28,()=>{ sfx.pick(); openMode(); });
   zone(98,152,124,28,()=>{ focus.row=2; choose(); });
 }
 function draw(){
   g=screenCtx; g.imageSmoothingEnabled=false; zones=[];
-  const menu=state==='title'||state==='select', cam=menu?T*26:dist*PPM;
+  const menu=state==='title'||state==='mode'||state==='select', cam=menu?T*26:dist*PPM;
   g.save(); if(shake>0) g.translate(Math.round(Math.sin(T*90)*3),Math.round(Math.cos(T*70)*2));
   background(cam);
   if(menu){
     dogX=160; drawParts(true); if(state==='title') drawDog(); foreground(cam); g.restore();
+    if(state==='mode'){ drawMode(); return; }
     if(state==='select'){ drawSelect(); return; }
     bigText('백구야, 집에 가자!',160,16,2,'#fff');
     text('멀리 떠나온 강아지들의 달리기',160,54,'#fff','center');
-    const b=Object.values(save.best); if(b.length) text('최고 기록 '+Math.min(...b).toFixed(2)+'초',160,72,'#ffe96b','center');
     button(160,157,120,touch?'터치해서 시작':'SPACE 시작',blink()); return;
   }
   // 집
@@ -793,21 +881,24 @@ function draw(){
   drawParts(true); if(!end){ drawObstacles(); drawItems(); } drawDog(); drawParts(false); foreground(cam); g.restore();
   if(flash>0){ g.globalAlpha=flash*2; R(0,0,W,H,'#fff'); g.globalAlpha=1; }
   if(state==='ready'){
-    text(touch?'왼쪽 터치: 점프':'스페이스바: 점프',160,28,'#fff','center'); text(touch?'오른쪽 꾹: 슬라이드':'↓ 키 꾹: 슬라이드',160,44,'#fff','center');
+    if(mode==='mash') text(touch?'화면을 빠르게 두드리세요!':'스페이스바를 빠르게 연타하세요!',160,36,'#fff','center');
+    else { text(touch?'왼쪽 터치: 점프':'스페이스바: 점프',160,28,'#fff','center'); text(touch?'오른쪽 꾹: 슬라이드':'↓ 키 꾹: 슬라이드',160,44,'#fff','center'); }
     if(count>0) bigText(''+count,160,58,3,'#ffe96b');
-    playButtons();
+    if(mode==='mash') mashButton('준비...'); else playButtons();
   }
   if(state==='run'){ hud(); if(banner>0&&fever<=0&&(boost<=0||time<1)){ if(time<1) bigText('출발!',160,56,3,'#ffe96b'); else text(SEASONS[seasonIdx].name,170,38,'#fff','center'); } }
   if(state==='home') bigText('집이다!',160,24,3,'#ffe96b');
   if(state==='tired'){ text('지쳤어요... 조금 쉬었다 가자',160,40,'#fff','center'); }
   if(state==='result'){
-    const px=won?0:134; panel(px+8,6,170,122); text((won?RANKS[Math.min(hits,3)]:'지친')+' '+dog.name,px+93,11,RED,'center',null);
-    const rows=[['기록',won?time.toFixed(2)+'초':'-'],['최고 기록',save.best[dog.id]?save.best[dog.id].toFixed(2)+'초':'-'],['달린 거리',Math.floor(dist)+'/'+GOAL+'m'],['피한 장애물',cleared+'개'],['부딪힘',hits+'번'],['번 뼈다귀','+'+earned]];
+    const px=won?0:134; panel(px+8,6,170,122); text((mode==='mash'?MASH.ranks.find(r=>time<r[0])[1]:won?RANKS[Math.min(hits,3)]:'지친')+' '+dog.name,px+93,11,RED,'center',null);
+    const rows=mode==='mash'?[['기록',time.toFixed(2)+'초'],['최고 기록',mashBest.toFixed(2)+'초'],['최고 속도',Math.round(topV*3.6)+' km/h'],['연타',taps+'번 ('+(taps/time).toFixed(1)+'/초)'],['뼈다귀',bones+'개']]:[['기록',won?time.toFixed(2)+'초':'-'],['최고 기록',save.best[dog.id]?save.best[dog.id].toFixed(2)+'초':'-'],['달린 거리',Math.floor(dist)+'/'+GOAL+'m'],['피한 장애물',cleared+'개'],['부딪힘',hits+'번'],['번 뼈다귀','+'+earned]];
     rows.forEach(([a,b],i)=>{ text(a,px+17,28+i*16,'#75594c','left',null); text(b,px+169,28+i*16,i===5?'#2f7d4f':INK,'right',null); });
-    boneCount(save.bones,won?313:textW(''+save.bones)+26,5); if(newBest&&T%.6<.42) text('신기록!',250,70,'#ffe96b','center');
+    if(mode==='mash') text('창을 닫으면 지워져요',px+93,109,'#a3927f','center',null);
+    else boneCount(save.bones,won?313:textW(''+save.bones)+26,5);
+    if(newBest&&T%.6<.42) text('신기록!',250,70,'#ffe96b','center');
     if(stT>1){
-      button(86,157,124,touch?'다시 달리기':'SPACE 다시',blink()); button(222,157,116,touch?'강아지·상점':'S 강아지·상점',false);
-      zone(20,150,132,30,()=>{ sfx.bark(); start(); }); zone(160,150,124,30,()=>{ sfx.pick(); openSelect(); });
+      button(86,157,124,touch?'다시 달리기':'SPACE 다시',blink()); button(222,157,116,(touch?'':'S ')+(mode==='mash'?'모드 고르기':'강아지·상점'),false);
+      zone(20,150,132,30,()=>{ sfx.bark(); start(); }); zone(160,150,124,30,leave);
     }
   }
 }
