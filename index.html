@@ -32,10 +32,14 @@ canvas{display:block;width:100%;height:100%;image-rendering:pixelated}
 <script>
 'use strict';
 /* ───────── 조절하기 쉬운 값들 ───────── */
-const GOAL = 500;          // 집까지 거리(m)
+const GOAL = 600;          // 집까지 거리(m)
 const PUSH = 2.0;          // 한 번 누를 때 붙는 속도
 const DRAG = 0.9;          // 속도가 줄어드는 정도
-const MAX_SPEED = 27;      // 최고 속도(m/s)
+const MAX_SPEED = 55;      // 최고 속도(m/s)
+const LATE_HELP = 0.25;    // 집에 가까워질수록 한 번 누르는 힘이 세지는 정도(0.25 = 최대 +25%)
+const BOOST_TIME = 1.3;    // 뼈다귀 부스트 지속 시간(초)
+const BOOST_PUSH = 1.2;    // 부스트 중 누르는 힘 배수
+const BONE_GAP = 90;       // 뼈다귀 간격(m)
 const FEVER_TIME = 4;      // 하얀마음 모드 지속 시간(초)
 const PPM = 12;            // 1m당 픽셀
 const RANKS = [[22,'전설의 백구'],[27,'번개 백구'],[34,'씩씩한 백구'],[45,'산책하는 백구'],[1e9,'느긋한 백구']];
@@ -68,20 +72,24 @@ function map(rows,x,y,pal){
 // 글자는 따로 그려 반투명 픽셀을 없앤 뒤(도트가 또렷해짐) 재사용한다
 const measure=document.createElement('canvas').getContext('2d',{willReadFrequently:true}), textCache=new Map(), BIG='96px Galmuri11, monospace';
 // 12px 글꼴을 8배(96px)로 그리고 8px 칸의 가운데를 읽으면 원래 도트가 그대로 나온다. 글자 사이는 1px 띄운다
-function textW(s){ measure.font=BIG; let w=0; for(const ch of s) w+=Math.round(measure.measureText(ch).width/8)+1; return w-1; }
+// 한 번 읽은 글자는 보관해 두어 달리는 중에 화면이 끊기지 않게 한다
+const glyphs=new Map();
+function glyph(ch){
+  let q=glyphs.get(ch); if(q) return q;
+  const m=measure; m.canvas.width=16*8; m.canvas.height=18*8; m.font=BIG; m.textBaseline='alphabetic'; m.fillStyle='#000';
+  const w=Math.round(m.measureText(ch).width/8); m.fillText(ch,0,13*8);
+  const d=m.getImageData(0,0,128,144).data, dots=[];
+  for(let y=0;y<18;y++) for(let x=0;x<16;x++) if(d[((y*8+4)*128+x*8+4)*4+3]>128) dots.push([x,y]);
+  q={w,dots}; glyphs.set(ch,q); return q;
+}
+function textW(s){ let w=0; for(const ch of s) w+=glyph(ch).w+1; return w-1; }
 function textImg(s,c,o){
   const key=s+'|'+c+'|'+o; let img=textCache.get(key); if(img) return img;
-  if(textCache.size>400) textCache.clear();
-  const w=textW(s)+4, h=18, m=measure; m.canvas.width=w*8; m.canvas.height=h*8;
-  m.font=BIG; m.textBaseline='alphabetic'; m.fillStyle='#000';
-  let cx=2; for(const ch of s){ m.fillText(ch,cx*8,13*8); cx+=Math.round(m.measureText(ch).width/8)+1; }
-  const d=m.getImageData(0,0,w*8,h*8).data, on=(x,y)=>x>=0&&y>=0&&x<w&&y<h&&d[((y*8+4)*w*8+x*8+4)*4+3]>128;
-  img=document.createElement('canvas'); img.width=w; img.height=h; const q=img.getContext('2d');
-  for(let y=0;y<h;y++) for(let x=0;x<w;x++){
-    if(on(x,y)) q.fillStyle=c;
-    else if(o&&(on(x-1,y)||on(x+1,y)||on(x,y-1)||on(x,y+1)||on(x-1,y-1)||on(x+1,y-1)||on(x-1,y+1)||on(x+1,y+1))) q.fillStyle=o;
-    else continue;
-    q.fillRect(x,y,1,1);
+  if(textCache.size>400) textCache.delete(textCache.keys().next().value);
+  img=document.createElement('canvas'); img.width=textW(s)+4; img.height=18; const q=img.getContext('2d');
+  for(const edge of o?[true,false]:[false]){
+    q.fillStyle=edge?o:c; let cx=2;
+    for(const ch of s){ const G=glyph(ch); for(const [x,y] of G.dots) edge?q.fillRect(cx+x-1,y-1,3,3):q.fillRect(cx+x,y,1,1); cx+=G.w+1; }
   }
   textCache.set(key,img); return img;
 }
@@ -223,7 +231,7 @@ function schedule(){
   if(!ac||ac.state!=='running') return;
   if(nextT<ac.currentTime) nextT=ac.currentTime+.05;
   while(nextT<ac.currentTime+.16){
-    const run=music==='run', d=run?(fever>0?.158:.188):.27, t=nextT, i=step%TUNE.length, b=i%8, c=CH[CHORDS[i>>3]];
+    const run=music==='run', d=run?(fever>0||boost>0?.158:.188):.27, t=nextT, i=step%TUNE.length, b=i%8, c=CH[CHORDS[i>>3]];
     const n=TUNE[i];
     if(n!=='.'){
       let len=1; while(len<4&&TUNE[i+len]==='.') len++;
@@ -245,7 +253,7 @@ const now=()=>ac?ac.currentTime:0;
 const sfx={
   step(){ tone(fever>0?330:210,now(),.045,'triangle',.16,120); },
   bark(){ const t=now(); for(const o of [0,.15]){ tone(430,t+o,.09,'sawtooth',.16,760); tone(760,t+o+.04,.08,'square',.09,260); noise(t+o,.06,.1,1200); } },
-  bone(){ const t=now(); tone(988,t,.07,'square',.11); tone(1319,t+.07,.16,'square',.11); },
+  bone(){ const t=now(); tone(988,t,.07,'square',.12); tone(1319,t+.07,.16,'square',.12); tone(260,t+.05,.38,'sawtooth',.09,1250); noise(t+.05,.28,.09,2500); },
   beep(hi){ tone(hi?1047:523,now(),hi?.4:.14,'square',.13); },
   fever(){ const t=now(); ['G4','B4','D5','G5','B5','D6'].forEach((n,i)=>tone(hz(n),t+i*.055,.13,'square',.11)); },
   home(){ const t=now(); [['G4',0],['G4',.14],['G4',.28],['D5',.42],['B4',.7],['D5',.84],['G5',1]].forEach(([n,o])=>{ tone(hz(n),t+o,n==='G5'?.7:.15,'square',.12); tone(hz(n)/2,t+o,n==='G5'?.7:.15,'triangle',.2); }); }
@@ -256,14 +264,14 @@ function toggleMute(){ muted=!muted; if(master) master.gain.value=muted?0:.5; tr
 showMute();
 
 /* ───────── 게임 상태 ───────── */
-let state='title', T=0, stT=0, dist=0, v=0, time=0, taps=0, gauge=0, fever=0, bones=0, top_=0, phase=0,
+let state='title', T=0, stT=0, dist=0, v=0, time=0, taps=0, gauge=0, fever=0, boost=0, bones=0, top_=0, phase=0,
     dogX=84, lastTap=-9, press=0, bubble=0, bubbleText='', banner=0, shownSeason=0, count=0, newBest=false, best=null, boneAt=[], flash=0;
 let parts=[];
-try{ const b=parseFloat(localStorage.getItem('baekgu-best')); if(b>0) best=b; }catch{}
+try{ const b=parseFloat(localStorage.getItem('baekgu-best-600')); if(b>0) best=b; }catch{}
 function go(s){ state=s; stT=0; }
 function start(){
-  dist=v=time=taps=gauge=fever=bones=top_=phase=bubble=flash=0; dogX=84; parts=[]; newBest=false; shownSeason=0; banner=0; count=4;
-  boneAt=[]; for(let d=35;d<GOAL-25;d+=38+hash(d)*14) boneAt.push(d);
+  dist=v=time=taps=gauge=fever=boost=bones=top_=phase=bubble=flash=0; dogX=84; parts=[]; newBest=false; shownSeason=0; banner=0; count=4;
+  boneAt=[]; for(let d=35;d<GOAL-25;d+=BONE_GAP-5+hash(d)*10) boneAt.push(d);
   setMusic('run'); go('ready');
 }
 function say(s,d=.9){ bubbleText=s; bubble=d; }
@@ -272,9 +280,10 @@ function tap(){
   if(state==='title'){ if(stT>.3){ sfx.bark(); start(); } return; }
   if(state==='result'){ if(stT>1&&gap>.7){ sfx.bark(); start(); } return; }   // 연타하다가 바로 넘어가지 않게
   if(state!=='run') return;
-  taps++; v=Math.min(MAX_SPEED,v+PUSH*(fever>0?1.3:1)); sfx.step();
+  taps++; v=Math.min(MAX_SPEED,v+PUSH*(1+LATE_HELP*dist/GOAL)*(fever>0?1.3:1)*(boost>0?BOOST_PUSH:1)); sfx.step();
+  dogX+=2.5;                                     // 누를 때마다 앞으로 움찔
   if(fever<=0){ gauge+=.024; if(gauge>=1) startFever(); }
-  for(let i=0;i<2;i++) add('dust',dogX-14,FOOT-2,rnd(-40,-12),rnd(-22,-4),rnd(.25,.5));
+  for(let i=0;i<3;i++) add('dust',dogX-14,FOOT-3,rnd(-46,-12),rnd(-34,-6),rnd(.3,.55));
   if(fever>0) add('heart',dogX+rnd(-16,14),FOOT-rnd(14,34),rnd(-50,-20),rnd(-34,-12),.9);
   if(taps%20===0){ say('멍!'); sfx.bark(); }
 }
@@ -305,15 +314,18 @@ function update(dt){
     time+=dt; v=Math.max(0,v-v*DRAG*dt-.25*dt); dist+=v*dt; top_=Math.max(top_,v);
     if(fever>0){ fever-=dt; gauge=Math.max(0,fever/FEVER_TIME); if(fever<=0){ fever=0; gauge=0; } }
     else gauge=Math.max(0,gauge-.06*dt);
+    boost=Math.max(0,boost-dt);
+    if(boost>0&&Math.random()<dt*40) add('fire',dogX-20,FOOT-rnd(4,24),rnd(-90,-40),rnd(-14,14),.4);
     dogX+=((84+v*1.6)-dogX)*Math.min(1,dt*3);
     while(boneAt.length&&(boneAt[0]-dist)*PPM+84<dogX+16){
-      boneAt.shift(); bones++; v=Math.min(MAX_SPEED,v+2.5); sfx.bone();
-      for(let i=0;i<9;i++) add('star',dogX+16,FOOT-24,rnd(-60,50),rnd(-60,20),.6);
+      boneAt.shift(); bones++; v=Math.min(MAX_SPEED,v+5); boost=BOOST_TIME; sfx.bone(); say('냠!',.7);
+      if(fever<=0) gauge=Math.min(.99,gauge+.08);
+      for(let i=0;i<14;i++) add(i%3?'star':'fire',dogX+16,FOOT-24,rnd(-60,50),rnd(-60,20),.6);
     }
     if(fever>0&&Math.random()<dt*18) add('star',dogX-18,FOOT-rnd(6,32),rnd(-70,-30),rnd(-10,10),.7);
     if(seasonIdx!==shownSeason){ shownSeason=seasonIdx; banner=2; }
-    if(dist>=GOAL){ dist=GOAL; fever=0; go('home'); sfx.home(); setMusic('title');
-      if(best===null||time<best){ best=time; newBest=true; try{localStorage.setItem('baekgu-best',time.toFixed(2));}catch{} } }
+    if(dist>=GOAL){ dist=GOAL; fever=boost=0; go('home'); sfx.home(); setMusic('title');
+      if(best===null||time<best){ best=time; newBest=true; try{localStorage.setItem('baekgu-best-600',time.toFixed(2));}catch{} } }
   }
   if(state==='home'||state==='result'){
     const tx=204; v=dogX<tx-1?Math.max(5,(tx-dogX)*.2):0; dogX=Math.min(tx,dogX+v*PPM*dt);
@@ -381,8 +393,9 @@ function drawParts(air){
   for(const p of parts){
     if(p.k.startsWith('air')!==air) continue;
     const x=p.x,y=p.y;
-    if(p.k==='dust'){ const s=1+Math.round((1-p.life/p.max)*3); R(x,y,s+1,s+1,seasonIdx===3?'#fff':'#fff2da'); }
+    if(p.k==='dust'){ const s=2+Math.round((1-p.life/p.max)*3); R(x-1,y-1,s+2,s+2,seasonIdx===3?'#7f90c4':P.rd); R(x,y,s,s,seasonIdx===3?'#fff':'#fff2da'); }
     else if(p.k==='heart') map(HEART,x,y,{x:p.r<.5?'#ff6f91':'#ff9fb5'});
+    else if(p.k==='fire'){ const s=1+Math.round(p.life/p.max*4); R(x,y,s+1,s,p.r<.5?'#ff8a3c':'#ffd34d'); }
     else if(p.k==='star') map(STAR,x,y,{x:p.r<.5?'#ffe25e':'#fffdf0'});
     else if(p.k==='air0'){ R(x,y,3,2,'#ffc4d8'); R(x+1,y+1,2,2,'#ff9dbd'); }
     else if(p.k==='air1'){ R(x,y,3,1,'#fff'); R(x+1,y-1,1,3,'#fff'); }
@@ -406,6 +419,7 @@ function drawDog(){
     ['#ff7b8f','#ffb35c','#ffe96b','#8fe08a','#7cc8ff','#c79bff'].forEach((c,i)=>{
       for(let k=0;k<16;k++) R(dogX-24-k*6,FOOT-31+i*3+Math.round(Math.sin(T*14-k*.7)*2),6,3,c); });
   }
+  if(boost>0&&!calm) for(let k=3;k>0;k--){ g.globalAlpha=.42-k*.1; g.drawImage(RUN[(Math.floor(phase/(Math.PI*2)*8)+8-k)%8],Math.round(dogX-26-k*11),y); g.globalAlpha=1; }  // 잔상
   g.drawImage(img,Math.round(dogX-26),y);
   if(bubble>0) drawBubble(dogX+8,FOOT-68,bubbleText);
 }
@@ -421,10 +435,11 @@ function hud(){
   const hx=40+200*p; R(hx-5,7,10,9,'#33264a'); R(hx-4,8,8,7,'#fff'); R(hx-4,5,2,4,'#33264a'); R(hx+2,5,2,4,'#33264a'); R(hx,10,1,2,'#33264a'); R(hx+3,11,2,1,'#33264a');
   for(let i=0;i<6;i++) R(246-i,4+i,2+i*2,1,'#e8484f'); R(242,10,10,6,'#ffe9c0'); R(246,12,3,4,'#8a5d42');
   text(time.toFixed(1)+'초',314,5,'#fff','right');
-  text(Math.round(v*3.6)+' km/h',6,21,'#ffe96b');
+  text(Math.round(v*3.6)+' km/h',6,21,boost>0?'#ff9d4d':'#ffe96b');
   g.drawImage(BONE_IMG,266,22); text('x'+bones,284,21);
   map(HEART,7,167,{x:'#ff6f91'}); R(15,165,82,9,'#33264a'); R(16,166,80,7,'#fff'); R(16,166,Math.round(80*gauge),7,fever>0?(T%.2<.1?'#ffe96b':'#ff8fa8'):'#ff8fa8');
   if(fever>0) text('하얀마음 모드!',W/2,38,T%.24<.12?'#ffe96b':'#fff','center');
+  if(boost>0&&fever<=0) text('뼈다귀 파워!',W/2,38,T%.2<.1?'#ff9d4d':'#ffe96b','center');
   spaceKey(160,157,v<3&&time>1.5?'연타!!':touch?'두드려!':'SPACE');
 }
 function draw(){
@@ -446,7 +461,7 @@ function draw(){
   drawParts(true); drawDog(); drawParts(false); foreground(cam);
   if(flash>0){ g.globalAlpha=flash*2; R(0,0,W,H,'#fff'); g.globalAlpha=1; }
   if(state==='ready'){ text(touch?'화면을 빠르게 두드리세요!':'스페이스바를 빠르게 연타하세요!',160,36,'#fff','center'); if(count>0) bigText(''+count,160,52,3,'#ffe96b'); spaceKey(160,157,'준비...'); }
-  if(state==='run'){ hud(); if(banner>0&&fever<=0){ if(time<1) bigText('출발!',160,46,3,'#ffe96b'); else text(SEASONS[seasonIdx].name,160,38,'#fff','center'); } }
+  if(state==='run'){ hud(); if(banner>0&&fever<=0&&boost<=0){ if(time<1) bigText('출발!',160,46,3,'#ffe96b'); else text(SEASONS[seasonIdx].name,160,38,'#fff','center'); } }
   if(state==='home') bigText('집이다!',160,24,3,'#ffe96b');
   if(state==='result'){
     const rank=RANKS.find(r=>time<r[0])[1]; panel(14,14,160,104);
@@ -458,9 +473,11 @@ function draw(){
   }
 }
 let prev=performance.now();
-function frame(t){ const dt=Math.min(.05,(t-prev)/1000); prev=t; if(dt>0) update(dt); draw(); requestAnimationFrame(frame); }
+function frame(t){ let dt=Math.min(.25,(t-prev)/1000); prev=t;
+  while(dt>0){ const d=Math.min(1/60,dt); update(d); dt-=d; }   // 화면이 잠깐 밀려도 게임 시간은 제대로 흐르게
+  draw(); requestAnimationFrame(frame); }
 setSeason(0);
-if(document.fonts) document.fonts.load('12px Galmuri11','백구').then(()=>textCache.clear()).catch(()=>{});
+if(document.fonts) document.fonts.load('12px Galmuri11','백구').then(()=>{ glyphs.clear(); textCache.clear(); for(const ch of '0123456789.초 km/hx멍!하얀마음모드뼈다귀파워연타SPACE봄여름가을겨울꽃들노눈길·') glyph(ch); }).catch(()=>{});
 requestAnimationFrame(frame);
 </script>
 </body>
